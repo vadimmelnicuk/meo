@@ -127,6 +127,84 @@ test('a live text model that rejects Save stays unsaved', async () => {
   expect(disk.get(fileUri.toString())).toBe('old');
 });
 
+function hostActions(choice, calls) {
+  return {
+    resolveSaveConflict: async () => { calls.push('prompt'); return choice; },
+    reloadTextModel: async (model) => {
+      calls.push('reload');
+      model.text = disk.get(fileUri.toString());
+      model.isDirty = false;
+      return true;
+    }
+  };
+}
+
+test('a save rejected after an agent write can overwrite the file', async () => {
+  disk.set(fileUri.toString(), 'agent edit');
+  const backing = textModel('MEO edit');
+  backing.save = async () => false;
+  const calls = [];
+  const document = new MarkdownCustomDocument(fileUri, 'MEO edit', backing, 'old');
+  document.bindLifecycle(() => {}, hostActions('overwrite', calls));
+
+  await document.save();
+  expect(calls).toEqual(['prompt', 'reload']);
+  expect(disk.get(fileUri.toString())).toBe('MEO edit');
+  expect(backing.isDirty).toBe(false);
+});
+
+test('a save rejected after an agent write can load the disk version', async () => {
+  disk.set(fileUri.toString(), 'agent edit');
+  const backing = textModel('MEO edit');
+  backing.save = async () => false;
+  const calls = [];
+  const document = new MarkdownCustomDocument(fileUri, 'MEO edit', backing, 'old');
+  document.bindLifecycle(() => {}, hostActions('discard', calls));
+
+  await document.save();
+  expect(disk.get(fileUri.toString())).toBe('agent edit');
+  expect(document.getText()).toBe('agent edit');
+});
+
+test('a cancelled save conflict leaves the file alone', async () => {
+  disk.set(fileUri.toString(), 'agent edit');
+  const backing = textModel('MEO edit');
+  backing.save = async () => false;
+  const calls = [];
+  const document = new MarkdownCustomDocument(fileUri, 'MEO edit', backing, 'old');
+  document.bindLifecycle(() => {}, hostActions(undefined, calls));
+
+  await expect(document.save()).rejects.toThrow('Failed to save');
+  expect(calls).toEqual(['prompt']);
+  expect(disk.get(fileUri.toString())).toBe('agent edit');
+});
+
+test('a stale dirty model that matches disk is cleaned without a prompt', async () => {
+  disk.set(fileUri.toString(), 'same');
+  const backing = textModel('same');
+  backing.save = async () => false;
+  const calls = [];
+  const document = new MarkdownCustomDocument(fileUri, 'same', backing, 'old');
+  document.bindLifecycle(() => {}, hostActions(undefined, calls));
+
+  await document.save();
+  expect(calls).toEqual(['reload']);
+  expect(backing.isDirty).toBe(false);
+});
+
+test('revert reloads a dirty text model from disk', async () => {
+  disk.set(fileUri.toString(), 'agent edit');
+  const backing = textModel('MEO edit');
+  const calls = [];
+  const document = new MarkdownCustomDocument(fileUri, 'MEO edit', backing, 'old');
+  document.bindLifecycle(() => {}, hostActions(undefined, calls));
+
+  await document.revert();
+  expect(calls).toEqual(['reload']);
+  expect(backing.isDirty).toBe(false);
+  expect(document.getText()).toBe('agent edit');
+});
+
 test('an agent write refreshes a clean file-backed editor without marking it dirty', async () => {
   disk.set(fileUri.toString(), 'old');
   const document = new MarkdownCustomDocument(fileUri, 'old', undefined, 'old');
