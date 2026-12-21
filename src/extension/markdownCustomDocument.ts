@@ -1,5 +1,14 @@
 import * as vscode from 'vscode';
 
+export type SaveConflictChoice = 'overwrite' | 'discard' | undefined;
+
+export type MarkdownDocumentHostActions = {
+  // Asks the user how to resolve a disk change that VS Code refused to overwrite.
+  resolveSaveConflict: (uri: vscode.Uri) => Promise<SaveConflictChoice>;
+  // Reloads a text model from disk and clears its dirty state. Returns false if that did not happen.
+  reloadTextModel: (textDocument: vscode.TextDocument) => Promise<boolean>;
+};
+
 export class MarkdownCustomDocument implements vscode.CustomDocument {
   private text: string;
   private savedText: string;
@@ -7,6 +16,7 @@ export class MarkdownCustomDocument implements vscode.CustomDocument {
   // VS Code may close this model while the custom editor is still open.
   private backingTextDocument: vscode.TextDocument | undefined;
   private onDisposed?: () => void;
+  private hostActions?: MarkdownDocumentHostActions;
   private readonly changeEmitter = new vscode.EventEmitter<'edit' | 'external'>();
   readonly onDidChangeContent = this.changeEmitter.event;
 
@@ -66,8 +76,9 @@ export class MarkdownCustomDocument implements vscode.CustomDocument {
     return new MarkdownCustomDocument(uri, text, textDocument, savedText);
   }
 
-  bindLifecycle(onDisposed: () => void): void {
+  bindLifecycle(onDisposed: () => void, hostActions?: MarkdownDocumentHostActions): void {
     this.onDisposed = onDisposed;
+    this.hostActions = hostActions;
   }
 
   get textDocument(): vscode.TextDocument | undefined {
@@ -141,7 +152,7 @@ export class MarkdownCustomDocument implements vscode.CustomDocument {
       try {
         const saved = await textDocument.save();
         if (!textDocument.isClosed) {
-          if (!saved && textDocument.isDirty) {
+          if (!saved && textDocument.isDirty && !await this.recoverRejectedSave(textDocument)) {
             throw new Error(`Failed to save ${this.uri.fsPath || this.uri.toString()}`);
           }
           this.text = textDocument.getText();
@@ -174,8 +185,43 @@ export class MarkdownCustomDocument implements vscode.CustomDocument {
     }
   }
 
+  // VS Code rejects saving a dirty text model when the file changed on disk after the
+  // model loaded (for example an agent wrote the file). The hidden model then stays dirty,
+  // stops picking up disk changes, and fails every later save. Resolve the conflict here.
+  private async recoverRejectedSave(textDocument: vscode.TextDocument): Promise<boolean> {
+    const hostActions = this.hostActions;
+    if (this.uri.scheme !== 'file' || !hostActions) {
+      return false;
+    }
+    const text = textDocument.getText();
+    const diskText = await readFileText(this.uri);
+    if (diskText !== text) {
+      const choice = await hostActions.resolveSaveConflict(this.uri);
+      if (choice === 'overwrite') {
+        await vscode.workspace.fs.writeFile(this.uri, Buffer.from(text, 'utf8'));
+      } else if (choice !== 'discard') {
+        return false;
+      }
+    }
+    if (!await hostActions.reloadTextModel(textDocument)) {
+      return false;
+    }
+    this.text = textDocument.isClosed ? await readFileText(this.uri) : textDocument.getText();
+    this.savedText = this.text;
+    return true;
+  }
+
   async revert(): Promise<void> {
     if (this.uri.scheme !== 'file') {
+      return;
+    }
+
+    // Editing a dirty text model back to the disk text leaves it dirty, so it would keep
+    // ignoring disk changes and reject saves. Reload it from disk instead.
+    const textDocument = this.textDocument;
+    if (textDocument?.isDirty && this.hostActions && await this.hostActions.reloadTextModel(textDocument)) {
+      this.text = textDocument.isClosed ? await readFileText(this.uri) : textDocument.getText();
+      this.savedText = this.text;
       return;
     }
 

@@ -69,7 +69,7 @@ import {
   resetThemeSettingsToDefault
 } from './shared/extensionConfig';
 import { createPanelSessionController, type ExportFormat, type PanelSession } from './extension/panelSession';
-import { MarkdownCustomDocument } from './extension/markdownCustomDocument';
+import { MarkdownCustomDocument, type SaveConflictChoice } from './extension/markdownCustomDocument';
 import { serializeThemeSettings, themePresets, type ThemeSettings, validateThemePayload } from './shared/themeDefaults';
 import {
   runWithTimedUiTimeout,
@@ -566,6 +566,9 @@ class MarkdownWebviewProvider implements vscode.CustomEditorProvider<MarkdownCus
       if (this.customDocuments.get(uri.toString()) === customDocument) {
         this.customDocuments.delete(uri.toString());
       }
+    }, {
+      resolveSaveConflict: (targetUri) => this.promptSaveConflict(targetUri),
+      reloadTextModel: (textDocument) => this.reloadTextModelFromDisk(textDocument)
     });
     this.customDocuments.set(uri.toString(), customDocument);
     customDocument.onDidChangeContent((kind) => {
@@ -582,6 +585,11 @@ class MarkdownWebviewProvider implements vscode.CustomEditorProvider<MarkdownCus
     token: vscode.CancellationToken
   ): Promise<void> {
     await this.resolveMarkdownEditor(document, panel, token);
+    // A text model can stay dirty after its editors close. Show that state on the tab
+    // instead of presenting unsaved text as if it matched the file.
+    if (document.textDocument?.isDirty) {
+      this.customDocumentChangeEmitter.fire({ document });
+    }
   }
 
   async saveCustomDocument(document: MarkdownCustomDocument): Promise<void> {
@@ -599,6 +607,60 @@ class MarkdownWebviewProvider implements vscode.CustomEditorProvider<MarkdownCus
     if (session && !await session.prepareSave()) {
       throw new Error(`Cannot save ${document.uri.fsPath || document.uri.toString()}: pending editor changes were not applied.`);
     }
+  }
+
+  private async promptSaveConflict(uri: vscode.Uri): Promise<SaveConflictChoice> {
+    const overwrite = 'Overwrite';
+    const discard = 'Discard My Changes';
+    const choice = await vscode.window.showWarningMessage(
+      `'${path.basename(uri.fsPath)}' was changed on disk after MEO loaded it.`,
+      {
+        modal: true,
+        detail: 'Overwrite replaces the file on disk with your version. Discard My Changes loads the version on disk.'
+      },
+      overwrite,
+      discard
+    );
+    if (choice === overwrite) {
+      return 'overwrite';
+    }
+    return choice === discard ? 'discard' : undefined;
+  }
+
+  // The extension API cannot revert a text model, so run VS Code's Revert File on a
+  // text editor for it. That reloads the model from disk and clears its dirty state.
+  private async reloadTextModelFromDisk(textDocument: vscode.TextDocument): Promise<boolean> {
+    const uriKey = textDocument.uri.toString();
+    const panel = Array.from(this.panelSessions.entries())
+      .find(([, session]) => session.document.uri.toString() === uriKey)?.[0];
+    const hadTextTab = vscode.window.tabGroups.all.some((group) => group.tabs.some(
+      (tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uriKey
+    ));
+    try {
+      await vscode.commands.executeCommand('vscode.openWith', textDocument.uri, 'default', {
+        viewColumn: panel?.viewColumn ?? vscode.ViewColumn.Active,
+        preserveFocus: false,
+        preview: true
+      });
+      if (vscode.window.activeTextEditor?.document.uri.toString() !== uriKey) {
+        return false;
+      }
+      await vscode.commands.executeCommand('workbench.action.files.revert');
+      if (!hadTextTab) {
+        const activeTab = vscode.window.tabGroups.activeTabGroup.activeTab;
+        if (activeTab?.input instanceof vscode.TabInputText && activeTab.input.uri.toString() === uriKey) {
+          await vscode.window.tabGroups.close(activeTab);
+        }
+      }
+    } catch (error) {
+      console.error('[MEO] reloadTextModelFromDisk', error);
+      return false;
+    } finally {
+      if (panel && this.panelSessions.has(panel)) {
+        panel.reveal(panel.viewColumn, false);
+      }
+    }
+    return textDocument.isClosed || !textDocument.isDirty;
   }
 
   async revertCustomDocument(document: MarkdownCustomDocument): Promise<void> {
